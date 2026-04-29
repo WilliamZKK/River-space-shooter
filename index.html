@@ -1,0 +1,772 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>桥头机枪手：像素防线</title>
+  <style>
+    :root {
+      color-scheme: dark;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+
+    body {
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: radial-gradient(circle at top, #1f2f52 0%, #0f162e 56%, #090d1c 100%);
+      color: #f4f7ff;
+      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      overflow: hidden;
+    }
+
+    .game-shell {
+      width: min(100vw, 980px);
+      padding: 14px;
+      border: 2px solid #8dc7ff;
+      border-radius: 10px;
+      background: rgba(11, 18, 38, 0.86);
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+    }
+
+    #gameCanvas {
+      width: 100%;
+      image-rendering: pixelated;
+      border: 2px solid #4e84c6;
+      border-radius: 8px;
+      background: #87ceeb;
+      display: block;
+    }
+
+    .hud {
+      margin-top: 12px;
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 8px;
+      font-size: 14px;
+    }
+
+    .panel {
+      border: 1px solid #3f6ca3;
+      border-radius: 8px;
+      background: rgba(17, 31, 57, 0.82);
+      padding: 7px 10px;
+      min-height: 54px;
+    }
+
+    .panel b {
+      display: block;
+      color: #8dd5ff;
+      margin-bottom: 4px;
+      font-size: 12px;
+      letter-spacing: 0.2px;
+    }
+
+    .tips {
+      margin-top: 10px;
+      font-size: 13px;
+      color: #c9deff;
+      opacity: 0.95;
+      line-height: 1.4;
+    }
+  </style>
+</head>
+<body>
+  <div class="game-shell">
+    <canvas id="gameCanvas" width="960" height="640"></canvas>
+    <div class="hud">
+      <div class="panel"><b>关卡</b><span id="levelInfo">1 / 3</span></div>
+      <div class="panel"><b>得分</b><span id="scoreInfo">0</span></div>
+      <div class="panel"><b>目标</b><span id="targetInfo">120</span></div>
+      <div class="panel"><b>机枪性能</b><span id="weaponInfo">伤害 1 · 射速 7</span></div>
+      <div class="panel"><b>基地耐久</b><span id="hpInfo">10</span></div>
+    </div>
+    <p class="tips">
+      鼠标：移动准星并按住左键连续射击。触屏：按住并拖动射击。击落补给箱可获得金币、回血或临时狂暴。达到每关目标后可升级机枪性能。
+    </p>
+  </div>
+
+  <script>
+    const canvas = document.getElementById("gameCanvas");
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+
+    const ui = {
+      level: document.getElementById("levelInfo"),
+      score: document.getElementById("scoreInfo"),
+      target: document.getElementById("targetInfo"),
+      weapon: document.getElementById("weaponInfo"),
+      hp: document.getElementById("hpInfo"),
+    };
+
+    const levelConfigs = [
+      { targetScore: 120, spawnRate: 1.2, zombieSpeed: 35, zombieHp: 2 },
+      { targetScore: 300, spawnRate: 1.9, zombieSpeed: 47, zombieHp: 3 },
+      { targetScore: 520, spawnRate: 2.8, zombieSpeed: 62, zombieHp: 4 },
+    ];
+
+    const state = {
+      running: true,
+      gameOver: false,
+      gameWon: false,
+      width: canvas.width,
+      height: canvas.height,
+      level: 0,
+      score: 0,
+      hp: 10,
+      baseY: canvas.height - 72,
+      pointer: { x: canvas.width / 2, y: canvas.height - 180, active: false },
+      input: { firing: false },
+      bullets: [],
+      zombies: [],
+      bonuses: [],
+      particles: [],
+      texts: [],
+      upgradeChoices: [],
+      awaitingUpgrade: false,
+      temporaryRapidFireUntil: 0,
+      lastTime: 0,
+      spawnAccum: 0,
+      fireCooldown: 0,
+      weapon: {
+        damage: 1,
+        fireRate: 7,
+        spread: 0.14,
+        bulletSpeed: 550,
+        bulletsPerShot: 1,
+      },
+    };
+
+    function rand(min, max) {
+      return Math.random() * (max - min) + min;
+    }
+
+    function now() {
+      return performance.now() / 1000;
+    }
+
+    function toCanvasPos(clientX, clientY) {
+      const rect = canvas.getBoundingClientRect();
+      const sx = canvas.width / rect.width;
+      const sy = canvas.height / rect.height;
+      return {
+        x: (clientX - rect.left) * sx,
+        y: (clientY - rect.top) * sy,
+      };
+    }
+
+    function setPointer(x, y) {
+      state.pointer.x = Math.max(0, Math.min(canvas.width, x));
+      state.pointer.y = Math.max(0, Math.min(canvas.height, y));
+    }
+
+    canvas.addEventListener("mousemove", (e) => {
+      const pos = toCanvasPos(e.clientX, e.clientY);
+      setPointer(pos.x, pos.y);
+      state.pointer.active = true;
+    });
+
+    function handlePrimaryDown(clientX, clientY) {
+      const pos = toCanvasPos(clientX, clientY);
+      setPointer(pos.x, pos.y);
+      state.pointer.active = true;
+      if (state.gameOver || state.gameWon) {
+        restartGame();
+        return;
+      }
+      if (state.awaitingUpgrade) {
+        handleUpgradeClick();
+        return;
+      }
+      state.input.firing = true;
+    }
+
+    canvas.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      handlePrimaryDown(e.clientX, e.clientY);
+    });
+
+    window.addEventListener("mouseup", () => {
+      state.input.firing = false;
+    });
+
+    canvas.addEventListener("touchstart", (e) => {
+      e.preventDefault();
+      const touch = e.touches[0];
+      if (!touch) return;
+      handlePrimaryDown(touch.clientX, touch.clientY);
+    }, { passive: false });
+
+    canvas.addEventListener("touchmove", (e) => {
+      e.preventDefault();
+      const touch = e.touches[0];
+      if (!touch) return;
+      const pos = toCanvasPos(touch.clientX, touch.clientY);
+      setPointer(pos.x, pos.y);
+      state.pointer.active = true;
+      if (!state.awaitingUpgrade && !state.gameOver && !state.gameWon) {
+        state.input.firing = true;
+      }
+    }, { passive: false });
+
+    canvas.addEventListener("touchend", (e) => {
+      e.preventDefault();
+      state.input.firing = false;
+    }, { passive: false });
+
+    canvas.addEventListener("click", (e) => {
+      if (state.awaitingUpgrade) {
+        const pos = toCanvasPos(e.clientX, e.clientY);
+        setPointer(pos.x, pos.y);
+        handleUpgradeClick();
+      }
+    });
+
+    function updateHud() {
+      const cfg = levelConfigs[Math.min(state.level, levelConfigs.length - 1)];
+      ui.level.textContent = `${Math.min(state.level + 1, 3)} / 3`;
+      ui.score.textContent = state.score.toString();
+      ui.target.textContent = cfg.targetScore.toString();
+      ui.weapon.textContent = `伤害 ${state.weapon.damage} · 射速 ${state.weapon.fireRate}`;
+      ui.hp.textContent = state.hp.toString();
+    }
+
+    function spawnZombie() {
+      const cfg = levelConfigs[state.level];
+      const bridgeLeft = state.width * 0.31;
+      const bridgeRight = state.width * 0.69;
+      const x = rand(bridgeLeft + 18, bridgeRight - 18);
+      state.zombies.push({
+        x,
+        y: -25,
+        w: 20,
+        h: 24,
+        hp: cfg.zombieHp,
+        speed: cfg.zombieSpeed + rand(-6, 10),
+        bob: rand(0, Math.PI * 2),
+      });
+    }
+
+    function spawnBonus(x, y) {
+      if (Math.random() > 0.28) return;
+      const types = ["coins", "heal", "rage"];
+      const type = types[Math.floor(Math.random() * types.length)];
+      state.bonuses.push({
+        x,
+        y,
+        vy: 40,
+        type,
+        r: 11,
+        ttl: 10,
+      });
+    }
+
+    function fireOneBurst(dt, t) {
+      let currentFireRate = state.weapon.fireRate;
+      if (t < state.temporaryRapidFireUntil) {
+        currentFireRate += 6;
+      }
+
+      state.fireCooldown -= dt;
+      if (!state.input.firing || state.fireCooldown > 0) return;
+
+      const baseX = state.width / 2;
+      const baseY = state.baseY - 16;
+      const angleBase = Math.atan2(state.pointer.y - baseY, state.pointer.x - baseX);
+
+      for (let i = 0; i < state.weapon.bulletsPerShot; i++) {
+        const offset = (i - (state.weapon.bulletsPerShot - 1) / 2) * 0.07;
+        const spread = rand(-state.weapon.spread, state.weapon.spread);
+        const a = angleBase + spread + offset;
+        state.bullets.push({
+          x: baseX,
+          y: baseY,
+          vx: Math.cos(a) * state.weapon.bulletSpeed,
+          vy: Math.sin(a) * state.weapon.bulletSpeed,
+          life: 1.25,
+          damage: state.weapon.damage,
+        });
+      }
+
+      state.fireCooldown = 1 / currentFireRate;
+      recoilParticles(baseX, baseY, angleBase);
+    }
+
+    function recoilParticles(x, y, a) {
+      for (let i = 0; i < 4; i++) {
+        state.particles.push({
+          x,
+          y,
+          vx: Math.cos(a + Math.PI + rand(-0.45, 0.45)) * rand(20, 55),
+          vy: Math.sin(a + Math.PI + rand(-0.45, 0.45)) * rand(20, 55),
+          ttl: rand(0.2, 0.35),
+          color: "#ffc46d",
+          size: rand(2, 4),
+        });
+      }
+    }
+
+    function hitParticles(x, y, color = "#d95a5a") {
+      for (let i = 0; i < 8; i++) {
+        state.particles.push({
+          x,
+          y,
+          vx: rand(-85, 85),
+          vy: rand(-85, 85),
+          ttl: rand(0.25, 0.55),
+          color,
+          size: rand(2, 4),
+        });
+      }
+    }
+
+    function floatingText(x, y, text, color) {
+      state.texts.push({
+        x,
+        y,
+        text,
+        color,
+        ttl: 0.8,
+      });
+    }
+
+    function chooseUpgrades() {
+      const all = [
+        {
+          key: "damage",
+          title: "穿甲弹",
+          desc: "机枪伤害 +1",
+          apply() {
+            state.weapon.damage += 1;
+          },
+        },
+        {
+          key: "firerate",
+          title: "高速枪机",
+          desc: "机枪射速 +2",
+          apply() {
+            state.weapon.fireRate += 2;
+          },
+        },
+        {
+          key: "spread",
+          title: "稳定枪托",
+          desc: "散射降低 20%",
+          apply() {
+            state.weapon.spread = Math.max(0.04, state.weapon.spread * 0.8);
+          },
+        },
+        {
+          key: "multishot",
+          title: "并列供弹",
+          desc: "每次发射 +1 子弹",
+          apply() {
+            state.weapon.bulletsPerShot = Math.min(4, state.weapon.bulletsPerShot + 1);
+          },
+        },
+        {
+          key: "velocity",
+          title: "高压装药",
+          desc: "弹速 +90",
+          apply() {
+            state.weapon.bulletSpeed += 90;
+          },
+        },
+      ];
+      const shuffled = [...all].sort(() => Math.random() - 0.5);
+      state.upgradeChoices = shuffled.slice(0, 3);
+    }
+
+    function applyUpgrade(index) {
+      const option = state.upgradeChoices[index];
+      if (!option) return;
+      option.apply();
+      floatingText(state.width * 0.5, state.height * 0.52, `升级：${option.title}`, "#8fffb2");
+      state.awaitingUpgrade = false;
+      state.level += 1;
+      state.spawnAccum = 0;
+      state.zombies.length = 0;
+      state.bullets.length = 0;
+      state.bonuses.length = 0;
+      if (state.level >= levelConfigs.length) {
+        state.gameWon = true;
+      }
+      updateHud();
+    }
+
+    function handleUpgradeClick() {
+      if (!state.awaitingUpgrade) return;
+      const y = state.pointer.y;
+      const startY = state.height * 0.42;
+      const cardH = 78;
+      const gap = 12;
+      for (let i = 0; i < 3; i++) {
+        const top = startY + i * (cardH + gap);
+        const bottom = top + cardH;
+        const left = state.width * 0.23;
+        const right = state.width * 0.77;
+        if (state.pointer.x >= left && state.pointer.x <= right && y >= top && y <= bottom) {
+          applyUpgrade(i);
+          break;
+        }
+      }
+    }
+
+    function update(dt, t) {
+      if (state.gameOver || state.gameWon) return;
+
+      if (state.awaitingUpgrade) {
+        state.input.firing = false;
+      } else {
+        const cfg = levelConfigs[state.level];
+        state.spawnAccum += dt * cfg.spawnRate;
+        while (state.spawnAccum >= 1) {
+          spawnZombie();
+          state.spawnAccum -= 1;
+        }
+      }
+
+      fireOneBurst(dt, t);
+
+      for (let i = state.bullets.length - 1; i >= 0; i--) {
+        const b = state.bullets[i];
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        b.life -= dt;
+        if (b.life <= 0 || b.x < -20 || b.x > state.width + 20 || b.y < -20 || b.y > state.height + 20) {
+          state.bullets.splice(i, 1);
+        }
+      }
+
+      for (let i = state.zombies.length - 1; i >= 0; i--) {
+        const z = state.zombies[i];
+        z.y += z.speed * dt;
+        z.bob += dt * 6;
+        z.x += Math.sin(z.bob) * dt * 7;
+        if (z.y >= state.baseY - 8) {
+          state.hp -= 1;
+          hitParticles(z.x, state.baseY - 15, "#ff8e8e");
+          state.zombies.splice(i, 1);
+          if (state.hp <= 0) {
+            state.gameOver = true;
+          }
+        }
+      }
+
+      for (let i = state.bonuses.length - 1; i >= 0; i--) {
+        const b = state.bonuses[i];
+        b.y += b.vy * dt;
+        b.ttl -= dt;
+        if (b.ttl <= 0 || b.y > state.height + 40) {
+          state.bonuses.splice(i, 1);
+        }
+      }
+
+      for (let zi = state.zombies.length - 1; zi >= 0; zi--) {
+        const z = state.zombies[zi];
+        const halfW = z.w / 2;
+        const halfH = z.h / 2;
+        for (let bi = state.bullets.length - 1; bi >= 0; bi--) {
+          const b = state.bullets[bi];
+          if (b.x >= z.x - halfW && b.x <= z.x + halfW && b.y >= z.y - halfH && b.y <= z.y + halfH) {
+            z.hp -= b.damage;
+            state.bullets.splice(bi, 1);
+            hitParticles(b.x, b.y);
+            if (z.hp <= 0) {
+              state.score += 10;
+              floatingText(z.x, z.y - 10, "+10", "#ffe89a");
+              spawnBonus(z.x, z.y);
+              state.zombies.splice(zi, 1);
+            }
+            break;
+          }
+        }
+      }
+
+      for (let i = state.bonuses.length - 1; i >= 0; i--) {
+        const bonus = state.bonuses[i];
+        for (let bi = state.bullets.length - 1; bi >= 0; bi--) {
+          const b = state.bullets[bi];
+          const dx = b.x - bonus.x;
+          const dy = b.y - bonus.y;
+          if (dx * dx + dy * dy <= bonus.r * bonus.r) {
+            applyBonus(bonus);
+            state.bonuses.splice(i, 1);
+            state.bullets.splice(bi, 1);
+            break;
+          }
+        }
+      }
+
+      for (let i = state.particles.length - 1; i >= 0; i--) {
+        const p = state.particles[i];
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.ttl -= dt;
+        if (p.ttl <= 0) {
+          state.particles.splice(i, 1);
+        }
+      }
+
+      for (let i = state.texts.length - 1; i >= 0; i--) {
+        const txt = state.texts[i];
+        txt.y -= 22 * dt;
+        txt.ttl -= dt;
+        if (txt.ttl <= 0) {
+          state.texts.splice(i, 1);
+        }
+      }
+
+      const cfg = levelConfigs[state.level];
+      if (!state.awaitingUpgrade && state.score >= cfg.targetScore) {
+        if (state.level === levelConfigs.length - 1) {
+          state.gameWon = true;
+        } else {
+          chooseUpgrades();
+          state.awaitingUpgrade = true;
+        }
+      }
+
+      updateHud();
+    }
+
+    function applyBonus(bonus) {
+      if (bonus.type === "coins") {
+        state.score += 20;
+        floatingText(bonus.x, bonus.y, "+20 奖励", "#ffdc7d");
+      } else if (bonus.type === "heal") {
+        state.hp = Math.min(12, state.hp + 2);
+        floatingText(bonus.x, bonus.y, "基地 +2", "#9af9aa");
+      } else if (bonus.type === "rage") {
+        state.temporaryRapidFireUntil = now() + 6;
+        floatingText(bonus.x, bonus.y, "狂暴射速!", "#96f2ff");
+      }
+      hitParticles(bonus.x, bonus.y, "#8ce7ff");
+    }
+
+    function drawPixelRect(x, y, w, h, color) {
+      ctx.fillStyle = color;
+      ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+    }
+
+    function drawBackground(t) {
+      const grad = ctx.createLinearGradient(0, 0, 0, state.height);
+      grad.addColorStop(0, "#95d4ff");
+      grad.addColorStop(0.48, "#7ec0f0");
+      grad.addColorStop(1, "#4d7d58");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, state.width, state.height);
+
+      drawPixelRect(0, state.height * 0.26, state.width, state.height * 0.32, "#4ca2d8");
+      drawPixelRect(0, state.height * 0.34, state.width, state.height * 0.15, "#398dc0");
+
+      for (let i = 0; i < 18; i++) {
+        const waveX = (i * 70 + (t * 22) % 70) % state.width;
+        drawPixelRect(waveX, state.height * 0.4 + (i % 3) * 9, 28, 2, "rgba(188, 236, 255, 0.75)");
+      }
+
+      const bridgeX = state.width * 0.3;
+      const bridgeW = state.width * 0.4;
+      drawPixelRect(bridgeX, 0, bridgeW, state.height, "#9e8167");
+      for (let y = 0; y < state.height; y += 22) {
+        drawPixelRect(bridgeX + 5, y, bridgeW - 10, 3, "#836754");
+      }
+      for (let y = 0; y < state.height; y += 64) {
+        drawPixelRect(bridgeX - 8, y, 8, 22, "#6f5547");
+        drawPixelRect(bridgeX + bridgeW, y + 12, 8, 22, "#6f5547");
+      }
+
+      drawPixelRect(0, state.baseY + 12, state.width, state.height - state.baseY, "#35573a");
+    }
+
+    function drawGunner() {
+      const cx = state.width / 2;
+      const cy = state.baseY;
+      const aimA = Math.atan2(state.pointer.y - (cy - 18), state.pointer.x - cx);
+
+      drawPixelRect(cx - 22, cy - 10, 44, 28, "#32435e");
+      drawPixelRect(cx - 12, cy - 24, 24, 16, "#ffd39d");
+      drawPixelRect(cx - 8, cy - 20, 16, 4, "#3f2f2f");
+      drawPixelRect(cx - 18, cy + 18, 36, 14, "#25354f");
+
+      const gunLen = 48;
+      const gx = cx + Math.cos(aimA) * gunLen;
+      const gy = cy - 18 + Math.sin(aimA) * gunLen;
+      drawPixelRect(cx - 4, cy - 20, 8, 8, "#282828");
+      drawPixelRect((cx + gx) / 2 - 5, (cy - 18 + gy) / 2 - 4, 10, 8, "#343434");
+      drawPixelRect(gx - 6, gy - 3, 12, 6, "#1d1d1d");
+    }
+
+    function drawZombie(z) {
+      drawPixelRect(z.x - 10, z.y - 11, 20, 22, "#7caf78");
+      drawPixelRect(z.x - 7, z.y - 18, 14, 9, "#9add9a");
+      drawPixelRect(z.x - 6, z.y - 4, 4, 4, "#2f2f2f");
+      drawPixelRect(z.x + 2, z.y - 4, 4, 4, "#2f2f2f");
+      drawPixelRect(z.x - 9, z.y + 11, 7, 5, "#53714f");
+      drawPixelRect(z.x + 2, z.y + 11, 7, 5, "#53714f");
+      const hpW = 22;
+      const maxHp = levelConfigs[state.level].zombieHp;
+      drawPixelRect(z.x - hpW / 2, z.y - 23, hpW, 3, "#391d1d");
+      drawPixelRect(z.x - hpW / 2, z.y - 23, hpW * Math.max(0, z.hp / maxHp), 3, "#ff6c6c");
+    }
+
+    function drawBonus(b) {
+      const colors = {
+        coins: "#ffc64f",
+        heal: "#9ef98f",
+        rage: "#82e4ff",
+      };
+      drawPixelRect(b.x - 10, b.y - 10, 20, 20, colors[b.type] || "#ffffff");
+      drawPixelRect(b.x - 3, b.y - 3, 6, 6, "#1f2536");
+    }
+
+    function drawBullets() {
+      for (const b of state.bullets) {
+        drawPixelRect(b.x - 2, b.y - 2, 4, 4, "#ffe7b0");
+      }
+    }
+
+    function drawParticles() {
+      for (const p of state.particles) {
+        drawPixelRect(p.x, p.y, p.size, p.size, p.color);
+      }
+    }
+
+    function drawFloatingTexts() {
+      ctx.textAlign = "center";
+      ctx.font = "bold 14px monospace";
+      for (const txt of state.texts) {
+        ctx.globalAlpha = Math.max(0, txt.ttl / 0.8);
+        ctx.fillStyle = txt.color;
+        ctx.fillText(txt.text, txt.x, txt.y);
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    function drawCrosshair() {
+      if (!state.pointer.active) return;
+      const x = Math.round(state.pointer.x);
+      const y = Math.round(state.pointer.y);
+      drawPixelRect(x - 10, y, 8, 2, "#ffefef");
+      drawPixelRect(x + 2, y, 8, 2, "#ffefef");
+      drawPixelRect(x, y - 10, 2, 8, "#ffefef");
+      drawPixelRect(x, y + 2, 2, 8, "#ffefef");
+      drawPixelRect(x - 1, y - 1, 3, 3, "#ff9090");
+    }
+
+    function drawUpgradeOverlay() {
+      if (!state.awaitingUpgrade) return;
+      drawPixelRect(state.width * 0.14, state.height * 0.17, state.width * 0.72, state.height * 0.68, "rgba(10,16,33,0.9)");
+      ctx.fillStyle = "#cde8ff";
+      ctx.textAlign = "center";
+      ctx.font = "bold 30px sans-serif";
+      ctx.fillText(`第 ${state.level + 1} 关完成`, state.width / 2, state.height * 0.29);
+      ctx.font = "18px sans-serif";
+      ctx.fillText("选择一项机枪升级（点击或触摸卡片）", state.width / 2, state.height * 0.35);
+
+      const startY = state.height * 0.42;
+      const cardH = 78;
+      const gap = 12;
+      for (let i = 0; i < state.upgradeChoices.length; i++) {
+        const card = state.upgradeChoices[i];
+        const x = state.width * 0.23;
+        const y = startY + i * (cardH + gap);
+        drawPixelRect(x, y, state.width * 0.54, cardH, "#19325d");
+        drawPixelRect(x + 3, y + 3, state.width * 0.54 - 6, cardH - 6, "#29487f");
+        ctx.fillStyle = "#fff4ca";
+        ctx.font = "bold 22px sans-serif";
+        ctx.fillText(card.title, state.width / 2, y + 30);
+        ctx.fillStyle = "#d7e7ff";
+        ctx.font = "16px sans-serif";
+        ctx.fillText(card.desc, state.width / 2, y + 56);
+      }
+    }
+
+    function drawOutcome() {
+      if (!state.gameOver && !state.gameWon) return;
+      drawPixelRect(state.width * 0.12, state.height * 0.26, state.width * 0.76, state.height * 0.42, "rgba(5,9,21,0.88)");
+      ctx.textAlign = "center";
+      ctx.fillStyle = state.gameWon ? "#a8ffb6" : "#ff9d9d";
+      ctx.font = "bold 52px sans-serif";
+      ctx.fillText(state.gameWon ? "胜利守住桥面!" : "基地失守!", state.width / 2, state.height * 0.43);
+      ctx.fillStyle = "#dbe9ff";
+      ctx.font = "24px sans-serif";
+      ctx.fillText(`最终得分：${state.score}`, state.width / 2, state.height * 0.51);
+      ctx.font = "18px sans-serif";
+      ctx.fillText("点击或触屏重新开始", state.width / 2, state.height * 0.58);
+    }
+
+    function drawTopBanner(t) {
+      const cfg = levelConfigs[Math.min(state.level, levelConfigs.length - 1)];
+      drawPixelRect(0, 0, state.width, 34, "rgba(16, 23, 46, 0.8)");
+      ctx.fillStyle = "#cbe4ff";
+      ctx.textAlign = "left";
+      ctx.font = "16px sans-serif";
+      ctx.fillText(`桥头机枪手 · 第${Math.min(state.level + 1, 3)}关`, 12, 23);
+      ctx.textAlign = "right";
+      const rageLeft = Math.max(0, state.temporaryRapidFireUntil - t);
+      const status = rageLeft > 0 ? `狂暴剩余 ${rageLeft.toFixed(1)}s` : `目标分数 ${cfg.targetScore}`;
+      ctx.fillText(status, state.width - 12, 23);
+    }
+
+    function render(t) {
+      drawBackground(t);
+      drawGunner();
+      for (const z of state.zombies) drawZombie(z);
+      for (const b of state.bonuses) drawBonus(b);
+      drawBullets();
+      drawParticles();
+      drawFloatingTexts();
+      drawCrosshair();
+      drawTopBanner(t);
+      drawUpgradeOverlay();
+      drawOutcome();
+    }
+
+    function restartGame() {
+      state.level = 0;
+      state.score = 0;
+      state.hp = 10;
+      state.bullets = [];
+      state.zombies = [];
+      state.bonuses = [];
+      state.particles = [];
+      state.texts = [];
+      state.upgradeChoices = [];
+      state.awaitingUpgrade = false;
+      state.gameOver = false;
+      state.gameWon = false;
+      state.spawnAccum = 0;
+      state.fireCooldown = 0;
+      state.temporaryRapidFireUntil = 0;
+      state.weapon.damage = 1;
+      state.weapon.fireRate = 7;
+      state.weapon.spread = 0.14;
+      state.weapon.bulletSpeed = 550;
+      state.weapon.bulletsPerShot = 1;
+      updateHud();
+    }
+
+    function gameLoop(tsMs) {
+      const t = tsMs / 1000;
+      const dt = Math.min(0.033, Math.max(0.001, t - (state.lastTime || t)));
+      state.lastTime = t;
+
+      update(dt, t);
+      render(t);
+      requestAnimationFrame(gameLoop);
+    }
+
+    updateHud();
+    requestAnimationFrame(gameLoop);
+  </script>
+</body>
+</html>
